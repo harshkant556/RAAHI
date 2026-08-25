@@ -2,18 +2,39 @@ import Station from '../models/station.model.js';
 import Schedule from '../models/schedule.model.js';
 import Seat from '../models/seat.model.js';
 import Train from '../models/train.model.js';
+import { resolveStationAlias } from '../utils/stationAliases.js';
+import { calculateJourneyScore } from './journeyscore.services.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PRIVATE HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Resolve a station code to its MongoDB document.
- * @param {string} code - Station code e.g. 'TATA'
+ * Resolve a station code/name/alias to its MongoDB document.
+ * @param {string} query - Station code, name, city or alias e.g. 'TATA', 'JAMSHEDPUR', 'NDLS'
  * @returns {Promise<Object|null>}
  */
-const resolveStation = async (code) => {
-  return Station.findOne({ code: code.toUpperCase(), isActive: true }).lean();
+export const resolveStation = async (query) => {
+  if (!query || typeof query !== 'string') return null;
+
+  const trimmed = query.trim();
+  const aliasCode = resolveStationAlias(trimmed);
+  const searchCode = (aliasCode || trimmed).toUpperCase();
+
+  // 1. Try finding by exact code
+  let station = await Station.findOne({ code: searchCode, isActive: true }).lean();
+  if (station) return station;
+
+  // 2. Try finding by case-insensitive code, city, or name
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`^${escaped}$`, 'i');
+
+  station = await Station.findOne({
+    isActive: true,
+    $or: [{ code: searchCode }, { city: regex }, { name: regex }]
+  }).lean();
+
+  return station || null;
 };
 
 /**
@@ -21,13 +42,14 @@ const resolveStation = async (code) => {
  * @param {number} totalMinutes
  * @returns {{ hours: number, minutes: number, totalMinutes: number, display: string }}
  */
-const formatDuration = (totalMinutes) => {
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
+export const formatDuration = (totalMinutes) => {
+  const safeMinutes = Math.max(0, Math.round(totalMinutes || 0));
+  const hours = Math.floor(safeMinutes / 60);
+  const minutes = safeMinutes % 60;
   return {
     hours,
     minutes,
-    totalMinutes,
+    totalMinutes: safeMinutes,
     display: `${hours}h ${minutes}m`
   };
 };
@@ -40,7 +62,9 @@ const formatDuration = (totalMinutes) => {
  * @param {string} destinationCode
  * @returns {{ sourceStop: Object, destinationStop: Object }|null}
  */
-const findOrderedStops = (stops, sourceCode, destinationCode) => {
+export const findOrderedStops = (stops, sourceCode, destinationCode) => {
+  if (!Array.isArray(stops) || stops.length < 2) return null;
+
   const sourceIdx = stops.findIndex((s) => s.stationCode === sourceCode);
   const destinationIdx = stops.findIndex((s) => s.stationCode === destinationCode);
 
@@ -54,18 +78,21 @@ const findOrderedStops = (stops, sourceCode, destinationCode) => {
 };
 
 /**
- * Calculate actual journey duration in minutes between two stops, accounting for day count.
+ * Calculate actual journey duration in minutes between two stops, accounting for multi-day journeys.
  * @param {Object} sourceStop
  * @param {Object} destinationStop
  * @returns {number} duration in minutes
  */
-const calculateSegmentDuration = (sourceStop, destinationStop) => {
+export const calculateSegmentDuration = (sourceStop, destinationStop) => {
   try {
-    const [srcH, srcM] = (sourceStop.departureTime || '00:00').split(':').map(Number);
-    const [dstH, dstM] = (destinationStop.arrivalTime || '00:00').split(':').map(Number);
+    const [srcH, srcM] = (sourceStop.departureTime || sourceStop.arrivalTime || '00:00').split(':').map(Number);
+    const [dstH, dstM] = (destinationStop.arrivalTime || destinationStop.departureTime || '00:00').split(':').map(Number);
 
-    const srcTotalMinutes = srcH * 60 + srcM + (sourceStop.dayCount - 1) * 1440;
-    const dstTotalMinutes = dstH * 60 + dstM + (destinationStop.dayCount - 1) * 1440;
+    const srcDay = sourceStop.dayCount || 1;
+    const dstDay = destinationStop.dayCount || 1;
+
+    const srcTotalMinutes = srcH * 60 + srcM + (srcDay - 1) * 1440;
+    const dstTotalMinutes = dstH * 60 + dstM + (dstDay - 1) * 1440;
 
     return Math.max(0, dstTotalMinutes - srcTotalMinutes);
   } catch {
@@ -75,22 +102,39 @@ const calculateSegmentDuration = (sourceStop, destinationStop) => {
 
 /**
  * Calculate the pro-rated fare between two stops based on distance.
- * @param {Object} schedule - Full schedule document
+ * @param {Object} schedule - Schedule document
  * @param {Object} sourceStop
  * @param {Object} destinationStop
  * @param {string} classType
  * @returns {number} fare in INR (rounded to nearest 10)
  */
-const calculateSegmentFare = (schedule, sourceStop, destinationStop, classType) => {
-  const baseFare = schedule.fares?.get?.(classType) ?? (schedule.fares?.[classType] ?? 0);
-  if (!baseFare || !schedule.totalDistanceKm) return baseFare;
+export const calculateSegmentFare = (schedule, sourceStop, destinationStop, classType) => {
+  let baseFare = null;
+  if (schedule.fares) {
+    if (typeof schedule.fares.get === 'function') {
+      baseFare = schedule.fares.get(classType);
+    } else if (schedule.fares[classType] !== undefined) {
+      baseFare = schedule.fares[classType];
+    }
+  }
 
-  const segmentDistanceKm = destinationStop.distanceFromSourceKm - sourceStop.distanceFromSourceKm;
+  if (!baseFare || !schedule.totalDistanceKm) {
+    return baseFare || 0;
+  }
+
+  const segmentDistanceKm = Math.max(
+    0,
+    (destinationStop.distanceFromSourceKm || 0) - (sourceStop.distanceFromSourceKm || 0)
+  );
+
+  if (segmentDistanceKm === 0) return baseFare;
+
   const proportion = segmentDistanceKm / schedule.totalDistanceKm;
   const rawFare = baseFare * proportion;
 
   // Round to nearest ₹10
-  return Math.round(rawFare / 10) * 10;
+  const roundedFare = Math.round(rawFare / 10) * 10;
+  return Math.max(roundedFare, 50); // Minimum nominal base ticket value
 };
 
 /**
@@ -98,13 +142,13 @@ const calculateSegmentFare = (schedule, sourceStop, destinationStop, classType) 
  * @param {ObjectId} trainId
  * @param {Date} journeyDate
  * @param {string} classType
- * @returns {Promise<{ available: number, held: number, booked: number, status: string }>}
+ * @returns {Promise<{ available: number, held: number, booked: number, total: number, status: string }>}
  */
-const getSeatAvailability = async (trainId, journeyDate, classType) => {
+export const getSeatAvailability = async (trainId, journeyDate, classType) => {
   const dateStart = new Date(journeyDate);
-  dateStart.setHours(0, 0, 0, 0);
+  dateStart.setUTCHours(0, 0, 0, 0);
   const dateEnd = new Date(dateStart);
-  dateEnd.setHours(23, 59, 59, 999);
+  dateEnd.setUTCHours(23, 59, 59, 999);
 
   const seats = await Seat.find({
     trainId,
@@ -115,7 +159,7 @@ const getSeatAvailability = async (trainId, journeyDate, classType) => {
     .lean();
 
   if (seats.length === 0) {
-    return { available: 0, held: 0, booked: 0, status: 'NOT_AVAILABLE', total: 0 };
+    return { available: 0, held: 0, booked: 0, total: 0, status: 'WL' };
   }
 
   const available = seats.filter((s) => s.status === 'AVAILABLE').length;
@@ -136,79 +180,15 @@ const getSeatAvailability = async (trainId, journeyDate, classType) => {
 };
 
 /**
- * Get the day-of-week abbreviation for a given date.
+ * Get the day-of-week abbreviation for a given date in UTC.
  * @param {Date} date
  * @returns {string} e.g. 'TUE'
  */
-const getDayAbbrev = (date) => {
-  return ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'][date.getDay()];
+export const getDayAbbrev = (date) => {
+  const dayIndex = date.getUTCDay !== undefined ? date.getUTCDay() : date.getDay();
+  return ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'][dayIndex];
 };
 
-/**
- * Train type priority map for scoring.
- */
-const TRAIN_TYPE_SCORE = {
-  'Vande Bharat': 30,
-  'Rajdhani': 27,
-  'Shatabdi': 25,
-  'Duronto': 23,
-  'Tejas': 22,
-  'Superfast': 18,
-  'Garib Rath': 15,
-  'Jan Shatabdi': 14,
-  'Mail/Express': 10
-};
-
-/**
- * Calculate a deterministic Journey Score (0–100) for sorting results.
- * Higher score = better journey.
- *
- * Factors (deterministic, no randomness):
- * - Train type prestige (max 30 pts)
- * - Speed efficiency (max 25 pts): distanceKm / durationMinutes ratio
- * - Seat availability ratio (max 25 pts)
- * - Departure time preference: 05:00–18:00 preferred (max 20 pts)
- *
- * @param {Object} params
- * @returns {number} Score 0–100
- */
-const calculateJourneyScore = ({
-  trainType,
-  segmentDurationMinutes,
-  segmentDistanceKm,
-  availability,
-  departureTime
-}) => {
-  // 1. Train type prestige
-  const typeScore = TRAIN_TYPE_SCORE[trainType] ?? 10;
-
-  // 2. Speed efficiency (km/h → normalized to 0–25)
-  const speedKmph = segmentDistanceKm / (segmentDurationMinutes / 60);
-  // Vande Bharat does ~100 km/h avg, mail trains do ~55. Normalize between 40–120.
-  const speedScore = Math.min(25, Math.max(0, Math.round(((speedKmph - 40) / 80) * 25)));
-
-  // 3. Seat availability ratio (0–25)
-  const availabilityRatio = availability.total > 0
-    ? availability.available / availability.total
-    : 0;
-  const availScore = Math.round(availabilityRatio * 25);
-
-  // 4. Departure time preference: 05:00–18:00 earns 20 pts, overnight earns 5 pts
-  let timeScore = 5;
-  if (departureTime) {
-    const [h] = departureTime.split(':').map(Number);
-    if (h >= 5 && h < 18) {
-      timeScore = 20;
-    } else if (h >= 18 && h < 22) {
-      timeScore = 12;
-    } else {
-      timeScore = 5;
-    }
-  }
-
-  const total = typeScore + speedScore + availScore + timeScore;
-  return Math.min(100, Math.max(0, total));
-};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DTO BUILDER
@@ -218,7 +198,7 @@ const calculateJourneyScore = ({
  * Build a frontend-ready Train Search Result DTO.
  * Never exposes raw MongoDB documents or internal IDs.
  */
-const buildTrainResultDTO = ({
+export const buildTrainResultDTO = ({
   schedule,
   sourceStop,
   destinationStop,
@@ -274,7 +254,7 @@ const buildTrainResultDTO = ({
 /**
  * Search for direct trains between two stations on a given date and class.
  *
- * @param {{ sourceCode, destinationCode, journeyDate, classType }} params
+ * @param {{ sourceQuery: string, destinationQuery: string, journeyDate: Date, classType: string }} params
  * @returns {Promise<{
  *   sourceStation: Object,
  *   destinationStation: Object,
@@ -282,62 +262,99 @@ const buildTrainResultDTO = ({
  *   meta: Object
  * }>}
  */
-export const searchTrains = async ({ sourceCode, destinationCode, journeyDate, classType }) => {
-  // 1. Resolve stations
+export const searchTrains = async ({ sourceQuery, destinationQuery, journeyDate, classType }) => {
+  // 1. Resolve stations using code/alias/city/name
   const [sourceStation, destinationStation] = await Promise.all([
-    resolveStation(sourceCode),
-    resolveStation(destinationCode)
+    resolveStation(sourceQuery),
+    resolveStation(destinationQuery)
   ]);
 
   if (!sourceStation) {
-    const err = new Error(`Station with code "${sourceCode}" was not found.`);
+    const err = new Error(`Station "${sourceQuery}" was not found.`);
     err.code = 'STATION_NOT_FOUND';
     err.field = 'source';
     throw err;
   }
 
   if (!destinationStation) {
-    const err = new Error(`Station with code "${destinationCode}" was not found.`);
+    const err = new Error(`Station "${destinationQuery}" was not found.`);
     err.code = 'STATION_NOT_FOUND';
     err.field = 'destination';
     throw err;
   }
 
-  // 2. Get day-of-week for filtering runsOnDays
-  const dayAbbrev = getDayAbbrev(journeyDate);
+  if (sourceStation.code === destinationStation.code) {
+    const err = new Error('Source and destination resolve to the same station.');
+    err.code = 'INVALID_REQUEST';
+    err.field = 'destination';
+    throw err;
+  }
 
-  // 3. Find all active schedules whose stops contain BOTH station codes
+  // 2. Get day-of-week in UTC for filtering runsOnDays
+  const dayAbbrev = getDayAbbrev(journeyDate);
+  const journeyDateStr = journeyDate.toISOString().split('T')[0];
+
+  // 3. Find all active schedules whose stops contain BOTH station codes and runs on requested day
   const schedules = await Schedule.find({
     isActive: true,
     runsOnDays: dayAbbrev,
-    'stops.stationCode': { $all: [sourceCode, destinationCode] }
+    'stops.stationCode': { $all: [sourceStation.code, destinationStation.code] }
   }).lean();
 
   if (schedules.length === 0) {
     return {
-      sourceStation,
-      destinationStation,
+      sourceStation: {
+        code: sourceStation.code,
+        name: sourceStation.name,
+        city: sourceStation.city,
+        state: sourceStation.state,
+        zone: sourceStation.zone
+      },
+      destinationStation: {
+        code: destinationStation.code,
+        name: destinationStation.name,
+        city: destinationStation.city,
+        state: destinationStation.state,
+        zone: destinationStation.zone
+      },
       results: [],
-      meta: { dayOfWeek: dayAbbrev, journeyDate: journeyDate.toISOString().split('T')[0] }
+      meta: {
+        dayOfWeek: dayAbbrev,
+        journeyDate: journeyDateStr,
+        totalResults: 0,
+        classType
+      }
     };
   }
 
-  // 4. For each schedule: validate order, class, compute duration/fare/availability/score
+  // 4. For each schedule: validate stop order, class availability, compute duration/fare/availability/score
   const resultPromises = schedules.map(async (schedule) => {
-    // 4a. Validate that the train supports the requested class
-    if (!schedule.fares?.has?.(classType) && !schedule.fares?.[classType]) {
+    // 4a. Validate that the train supports the requested class and has a fare
+    let baseFare = null;
+    if (schedule.fares) {
+      if (typeof schedule.fares.get === 'function') {
+        baseFare = schedule.fares.get(classType);
+      } else if (schedule.fares[classType] !== undefined) {
+        baseFare = schedule.fares[classType];
+      }
+    }
+
+    if (!baseFare || baseFare <= 0) {
       return null;
     }
 
     // 4b. Find ordered source/destination stops
-    const orderedStops = findOrderedStops(schedule.stops, sourceCode, destinationCode);
+    const orderedStops = findOrderedStops(schedule.stops, sourceStation.code, destinationStation.code);
     if (!orderedStops) return null;
 
     const { sourceStop, destinationStop } = orderedStops;
 
     // 4c. Calculate segment duration & distance
     const durationMinutes = calculateSegmentDuration(sourceStop, destinationStop);
-    const segmentDistanceKm = destinationStop.distanceFromSourceKm - sourceStop.distanceFromSourceKm;
+    const segmentDistanceKm = Math.max(
+      0,
+      destinationStop.distanceFromSourceKm - sourceStop.distanceFromSourceKm
+    );
 
     // 4d. Calculate fare for the segment
     const fare = calculateSegmentFare(schedule, sourceStop, destinationStop, classType);
@@ -348,16 +365,19 @@ export const searchTrains = async ({ sourceCode, destinationCode, journeyDate, c
 
     const availability = await getSeatAvailability(trainDoc._id, journeyDate, classType);
 
-    // 4f. Calculate journey score
-    const journeyScore = calculateJourneyScore({
+    // 4f. Calculate deterministic journey score (Fare 30%, Duration 25%, Availability 20%, Punctuality 15%, Connection Risk 10%)
+    const { score: journeyScore } = calculateJourneyScore({
+      fare,
+      durationMinutes,
+      distanceKm: segmentDistanceKm,
+      status: availability.status,
+      availableSeats: availability.available,
+      totalSeats: availability.total,
       trainType: schedule.trainType,
-      segmentDurationMinutes: durationMinutes,
-      segmentDistanceKm,
-      availability,
-      departureTime: sourceStop.departureTime
+      isDirect: true
     });
 
-    // 4g. Build DTO
+    // 4g. Build frontend-ready DTO
     return buildTrainResultDTO({
       schedule,
       sourceStop,
@@ -395,7 +415,7 @@ export const searchTrains = async ({ sourceCode, destinationCode, journeyDate, c
     results,
     meta: {
       dayOfWeek: dayAbbrev,
-      journeyDate: journeyDate.toISOString().split('T')[0],
+      journeyDate: journeyDateStr,
       totalResults: results.length,
       classType
     }

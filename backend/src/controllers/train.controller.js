@@ -9,10 +9,10 @@ import { sendSuccess, sendError } from '../utils/response.js';
  * on a given date for a requested coach class.
  *
  * Query Params:
- *   source       - Station code (e.g. TATA)
- *   destination  - Station code (e.g. NDLS)
+ *   source       - Station code or alias/city (e.g. TATA, JAMSHEDPUR)
+ *   destination  - Station code or alias/city (e.g. NDLS, DELHI)
  *   date         - Travel date in YYYY-MM-DD format (e.g. 2026-08-25)
- *   class        - Coach class alias (e.g. AC3, 3A, SL, SLEEPER, CC)
+ *   class        - Coach class alias (e.g. AC3, 3A, SL, SLEEPER, CC, 1A, 2A)
  */
 export const searchTrainsHandler = async (req, res) => {
   try {
@@ -23,12 +23,12 @@ export const searchTrainsHandler = async (req, res) => {
       return sendError(res, 400, 'INVALID_REQUEST', 'One or more query parameters are invalid.', errors);
     }
 
-    const { sourceCode, destinationCode, journeyDate, journeyDateStr, classType } = normalized;
+    const { sourceQuery, destinationQuery, journeyDate, journeyDateStr, classType } = normalized;
 
     // 2. Delegate to service layer
     const { sourceStation, destinationStation, results, meta } = await searchTrains({
-      sourceCode,
-      destinationCode,
+      sourceQuery,
+      destinationQuery,
       journeyDate,
       classType
     });
@@ -39,7 +39,7 @@ export const searchTrainsHandler = async (req, res) => {
         res,
         404,
         'NO_TRAINS_FOUND',
-        `No trains found from ${sourceCode} to ${destinationCode} on ${journeyDateStr} in class ${classType}.`,
+        `No trains found from ${sourceStation.name} (${sourceStation.code}) to ${destinationStation.name} (${destinationStation.code}) on ${journeyDateStr} in class ${classType}.`,
         {
           source: sourceStation,
           destination: destinationStation,
@@ -55,10 +55,10 @@ export const searchTrainsHandler = async (req, res) => {
       `Found ${results.length} train(s) from ${sourceStation.city} to ${destinationStation.city}.`,
       {
         query: {
-          source: sourceCode,
-          destination: destinationCode,
+          source: sourceStation.code,
+          destination: destinationStation.code,
           date: journeyDateStr,
-          classType
+          class: classType
         },
         sourceStation,
         destinationStation,
@@ -75,6 +75,25 @@ export const searchTrainsHandler = async (req, res) => {
         'STATION_NOT_FOUND',
         error.message,
         { field: error.field }
+      );
+    }
+
+    if (error.code === 'INVALID_REQUEST') {
+      return sendError(
+        res,
+        400,
+        'INVALID_REQUEST',
+        error.message,
+        error.field ? { field: error.field } : null
+      );
+    }
+
+    if (error.code === 'NO_TRAINS_FOUND') {
+      return sendError(
+        res,
+        404,
+        'NO_TRAINS_FOUND',
+        error.message
       );
     }
 

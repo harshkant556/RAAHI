@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import apiV1Routes from './routes/index.js';
 
 const app = express();
 
@@ -21,10 +22,15 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// API v1 Routes
+app.use('/api/v1', apiV1Routes);
+
 // 404 Route Handler
 app.use((req, res) => {
   res.status(404).json({
     status: 'error',
+    success: false,
+    errorCode: 'NOT_FOUND',
     message: `Cannot ${req.method} ${req.originalUrl}`
   });
 });
@@ -34,6 +40,8 @@ app.use((err, req, res, next) => {
   console.error('[Error]', err.stack || err.message);
   res.status(err.status || 500).json({
     status: 'error',
+    success: false,
+    errorCode: 'SERVER_ERROR',
     message: err.message || 'Internal Server Error'
   });
 });
